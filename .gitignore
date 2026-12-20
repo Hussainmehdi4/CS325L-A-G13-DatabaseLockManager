@@ -1,0 +1,7 @@
+build/
+*.o
+*.obj
+*.exe
+*.pro.user*
+CMakeLists.txt.user*
+.qmake.stash
