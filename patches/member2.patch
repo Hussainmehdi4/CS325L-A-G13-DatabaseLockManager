@@ -1,0 +1,253 @@
+diff -ruN a/Makefile b/Makefile
+--- a/Makefile	2026-12-22 22:57:37.255904296 +0500
++++ b/Makefile	2026-12-22 22:57:37.285939073 +0500
+@@ -153,6 +153,7 @@
+ 	$U/_dorphan\
+ 	$U/_sync\
+ 	$U/_locktest\
++	$U/_quantumtest\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff -ruN a/kernel/proc.c b/kernel/proc.c
+--- a/kernel/proc.c	2026-12-22 22:57:37.261388592 +0500
++++ b/kernel/proc.c	2026-12-22 22:57:37.289816370 +0500
+@@ -151,6 +151,8 @@
+     p->dblock_mode[i] = 0;
+     p->dblock_count[i] = 0;
+   }
++  p->quantum = 1;    // G13-M2: default quantum is 1 tick.
++  p->ticks_used = 0; // G13-M2:
+ 
+   return p;
+ }
+@@ -179,6 +181,8 @@
+     p->dblock_mode[i] = 0;
+     p->dblock_count[i] = 0;
+   }
++  p->quantum = 1;    // G13-M2:
++  p->ticks_used = 0; // G13-M2:
+   p->state = UNUSED;
+ }
+ 
+diff -ruN a/kernel/proc.h b/kernel/proc.h
+--- a/kernel/proc.h	2026-12-22 22:57:37.262246491 +0500
++++ b/kernel/proc.h	2026-12-22 22:57:37.290515369 +0500
+@@ -108,4 +108,6 @@
+   int dblock_rid[DBLOCK_MAX_HELD];   // G13-M1: held lock resource IDs
+   int dblock_mode[DBLOCK_MAX_HELD];  // G13-M1: 1=S, 2=X
+   int dblock_count[DBLOCK_MAX_HELD]; // G13-M1: re-entrant hold count
++  int quantum;                       // G13-M2: timer ticks per slice
++  int ticks_used;                    // G13-M2: ticks consumed in current slice
+ };
+diff -ruN a/kernel/syscall.c b/kernel/syscall.c
+--- a/kernel/syscall.c	2026-12-22 22:57:37.263110490 +0500
++++ b/kernel/syscall.c	2026-12-22 22:57:37.291149869 +0500
+@@ -104,6 +104,7 @@
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
+ extern uint64 sys_dblock(void);     // G13-M1:
++extern uint64 sys_setquantum(void); // G13-M2:
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -132,6 +133,7 @@
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
+   [SYS_dblock]     = sys_dblock,     // G13-M1:
++  [SYS_setquantum] = sys_setquantum, // G13-M2:
+   // clang-format on
+ };
+ 
+diff -ruN a/kernel/syscall.h b/kernel/syscall.h
+--- a/kernel/syscall.h	2026-12-22 22:57:37.263687190 +0500
++++ b/kernel/syscall.h	2026-12-22 22:57:37.291498268 +0500
+@@ -22,3 +22,4 @@
+ #define SYS_close  21
+ #define SYS_sync   22
+ #define SYS_dblock     23 // G13-M1:
++#define SYS_setquantum 24 // G13-M2:
+diff -ruN a/kernel/sysproc.c b/kernel/sysproc.c
+--- a/kernel/sysproc.c	2026-12-22 22:57:37.264618489 +0500
++++ b/kernel/sysproc.c	2026-12-22 22:57:37.292146668 +0500
+@@ -110,3 +110,29 @@
+   release(&tickslock);
+   return xticks;
+ }
++
++// G13-M2: set scheduling quantum (in timer ticks) for pid.
++extern struct proc proc[NPROC];
++
++uint64
++sys_setquantum(void)
++{
++  int pid, q;
++  argint(0, &pid);
++  argint(1, &q);
++  if (pid <= 0 || q <= 0)
++    return -1;
++  struct proc *p;
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED && p->pid == pid) {
++      p->quantum = q;
++      p->ticks_used = 0;
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
+diff -ruN a/kernel/trap.c b/kernel/trap.c
+--- a/kernel/trap.c	2026-12-22 22:57:37.265349189 +0500
++++ b/kernel/trap.c	2026-12-22 22:57:37.292929667 +0500
+@@ -82,8 +82,19 @@
+     kexit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2)
+-    yield();
++  if (which_dev == 2) {
++    // G13-M2: yield only once ticks_used reaches the process quantum.
++    int should_yield = 0;
++    acquire(&p->lock);
++    p->ticks_used++;
++    if (p->ticks_used >= p->quantum) {
++      p->ticks_used = 0;
++      should_yield = 1;
++    }
++    release(&p->lock);
++    if (should_yield)
++      yield();
++  }
+ 
+   prepare_return();
+ 
+diff -ruN a/user/quantumtest.c b/user/quantumtest.c
+--- a/user/quantumtest.c	1970-01-01 05:00:00.000000000 +0500
++++ b/user/quantumtest.c	2026-12-20 19:03:57.269806628 +0500
+@@ -0,0 +1,103 @@
++// G13-M2: User-space test for setquantum(pid, ticks).
++// Owner: Muhammad Ehtisham (242838).
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++static void
++fail(const char *msg)
++{
++  printf("FAIL: quantumtest: %s\n", msg);
++  exit(1);
++}
++
++static void
++spin_work(int q, int out_fd)
++{
++  int mypid = getpid();
++  if (setquantum(mypid, q) != 0)
++    fail("child setquantum failed");
++  // Wait briefly so sibling starts too.
++  pause(2);
++  int start = uptime();
++  volatile unsigned long work = 0;
++  int last = start;
++  int max_burst = 0;
++  int cur_burst = 0;
++  // Run until 40 ticks have elapsed, tracking uninterrupted tick progress.
++  while (uptime() - start < 40) {
++    work++;
++    if ((work & 0x3ffff) == 0) {
++      int now = uptime();
++      if (now == last) {
++        continue;
++      } else if (now == last + 1) {
++        cur_burst++;
++        if (cur_burst > max_burst)
++          max_burst = cur_burst;
++      } else {
++        // Descheduled for >= 1 tick.
++        cur_burst = 0;
++      }
++      last = now;
++    }
++  }
++  int result[2] = {q, max_burst};
++  write(out_fd, result, sizeof(result));
++  exit(0);
++}
++
++int
++main(void)
++{
++  printf("quantumtest: starting\n");
++
++  if (setquantum(-1, 2) != -1 || setquantum(0, 2) != -1 ||
++      setquantum(getpid(), 0) != -1 || setquantum(getpid(), -3) != -1 ||
++      setquantum(99999, 2) != -1)
++    fail("invalid args did not return -1");
++  printf("PASS: invalid arguments rejected\n");
++
++  int p[2];
++  if (pipe(p) < 0) fail("pipe failed");
++
++  int c1 = fork();
++  if (c1 == 0) {
++    close(p[0]);
++    spin_work(1, p[1]);
++  }
++  int c2 = fork();
++  if (c2 == 0) {
++    close(p[0]);
++    spin_work(6, p[1]);
++  }
++  // Extra contender to encourage preemption on 1-2 CPUs.
++  int c3 = fork();
++  if (c3 == 0) {
++    close(p[0]);
++    close(p[1]);
++    setquantum(getpid(), 1);
++    pause(2);
++    int s = uptime();
++    volatile unsigned long x = 0;
++    while (uptime() - s < 40) x++;
++    (void)x;
++    exit(0);
++  }
++  close(p[1]);
++  int r1[2] = {0, 0}, r2[2] = {0, 0};
++  if (read(p[0], r1, sizeof(r1)) != sizeof(r1) ||
++      read(p[0], r2, sizeof(r2)) != sizeof(r2))
++    fail("pipe read failed");
++  close(p[0]);
++  wait(0); wait(0); wait(0);
++
++  int b_small = r1[0] == 1 ? r1[1] : r2[1];
++  int b_large = r1[0] == 6 ? r1[1] : r2[1];
++  printf("quantum=1 max_uninterrupted=%d ticks, quantum=6 max_uninterrupted=%d ticks\n",
++         b_small, b_large);
++  if (b_large < b_small)
++    fail("larger quantum did not yield >= uninterrupted run length");
++  printf("PASS: quantumtest ALL PASSED\n");
++  exit(0);
++}
+diff -ruN a/user/user.h b/user/user.h
+--- a/user/user.h	2026-12-22 22:57:37.265728988 +0500
++++ b/user/user.h	2026-12-22 22:57:37.293301667 +0500
+@@ -26,6 +26,7 @@
+ int uptime(void);
+ int sync(void);
+ int dblock(int, int);                // G13-M1:
++int setquantum(int, int);            // G13-M2:
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+diff -ruN a/user/usys.pl b/user/usys.pl
+--- a/user/usys.pl	2026-12-22 22:57:37.266071988 +0500
++++ b/user/usys.pl	2026-12-22 22:57:37.293627267 +0500
+@@ -44,3 +44,4 @@
+ entry("uptime");
+ entry("sync");
+ entry("dblock");     # G13-M1:
++entry("setquantum"); # G13-M2:
